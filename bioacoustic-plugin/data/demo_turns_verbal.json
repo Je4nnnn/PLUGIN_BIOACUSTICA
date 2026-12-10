@@ -1,0 +1,117 @@
+{
+  "schema_version": "embox-verbal-turns/1.0",
+  "project_id": "Entrevistas_2026_Demo",
+  "recording_id": "demo_entrevista_pericial",
+  "time_origin": "decoded_audio_zero",
+  "audio_original": {
+    "path": "data/demo_entrevista_pericial.wav",
+    "sha256": "713479cd857a306207734d7a9e2877a861a2675c9a23340c4cc2b53842bc2049",
+    "sample_rate_hz": 16000,
+    "channels": 1,
+    "duration_ms": 36000
+  },
+  "speakers": [
+    {
+      "speaker_id": "E",
+      "role": "interviewer",
+      "label": "Entrevistador",
+      "manual_verified": true
+    },
+    {
+      "speaker_id": "P",
+      "role": "subject_of_interest",
+      "label": "Sujeto de interés (Demo)",
+      "manual_verified": true
+    }
+  ],
+  "turns": [
+    {
+      "turn_id": "T01",
+      "speaker_id": "E",
+      "role": "interviewer",
+      "turn_type": "question",
+      "start_ms": 800,
+      "end_ms": 4200,
+      "overlap": false,
+      "text": "Buenas tardes. Antes de comenzar, dígame cómo se siente en este momento.",
+      "word_count": 12,
+      "syllable_count": 23,
+      "disfluencies": []
+    },
+    {
+      "turn_id": "T02",
+      "speaker_id": "P",
+      "role": "subject_of_interest",
+      "turn_type": "answer",
+      "parent_question_id": "T01",
+      "start_ms": 4800,
+      "end_ms": 10200,
+      "overlap": false,
+      "text": "¡Estoy muy alterado por todo esto, ya lo expliqué antes y nadie escuchó!",
+      "word_count": 13,
+      "syllable_count": 25,
+      "disfluencies": []
+    },
+    {
+      "turn_id": "T03",
+      "speaker_id": "E",
+      "role": "interviewer",
+      "turn_type": "question",
+      "start_ms": 10800,
+      "end_ms": 13800,
+      "overlap": false,
+      "text": "Tómese un respiro tranquilo. Cuénteme primero su rutina habitual de trabajo.",
+      "word_count": 11,
+      "syllable_count": 24,
+      "disfluencies": []
+    },
+    {
+      "turn_id": "T04",
+      "speaker_id": "P",
+      "role": "subject_of_interest",
+      "turn_type": "answer",
+      "parent_question_id": "T03",
+      "start_ms": 14400,
+      "end_ms": 21400,
+      "overlap": false,
+      "text": "Trabajo de lunes a viernes en turno de mañana, llego cerca de las ocho y reviso el inventario.",
+      "word_count": 18,
+      "syllable_count": 34,
+      "disfluencies": []
+    },
+    {
+      "turn_id": "T05",
+      "speaker_id": "E",
+      "role": "interviewer",
+      "turn_type": "question",
+      "start_ms": 22000,
+      "end_ms": 25000,
+      "overlap": false,
+      "text": "¿Qué recuerda exactamente de lo ocurrido esa noche en la ruta?",
+      "word_count": 11,
+      "syllable_count": 22,
+      "disfluencies": []
+    },
+    {
+      "turn_id": "T06",
+      "speaker_id": "P",
+      "role": "subject_of_interest",
+      "turn_type": "answer",
+      "parent_question_id": "T05",
+      "start_ms": 25700,
+      "end_ms": 32200,
+      "overlap": false,
+      "text": "Fue de noche en la ruta... eh... no recuerdo bien quién conducía en ese instante.",
+      "word_count": 15,
+      "syllable_count": 28,
+      "disfluencies": [
+        {
+          "type": "pausa_llena",
+          "start_ms": 28400,
+          "end_ms": 28950,
+          "text": "eh..."
+        }
+      ]
+    }
+  ]
+}

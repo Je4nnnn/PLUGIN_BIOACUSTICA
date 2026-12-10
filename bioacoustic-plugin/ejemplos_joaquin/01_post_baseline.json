@@ -1,0 +1,13 @@
+{
+  "project_id": "Entrevistas_2026_Demo",
+  "recording_id": "demo_entrevista_pericial",
+  "audio_path": "data/demo_entrevista_pericial.wav",
+  "audio_origin": "original",
+  "subject_id": "P",
+  "ranges_ms": [
+    { "initTimeInMS": 14400, "lengthInMS": 7000 }
+  ],
+  "turns_verbal_path": "data/demo_turns_verbal.json",
+  "author": "María González",
+  "reason": "Tramo calmado seleccionado manualmente en línea de tiempo"
+}

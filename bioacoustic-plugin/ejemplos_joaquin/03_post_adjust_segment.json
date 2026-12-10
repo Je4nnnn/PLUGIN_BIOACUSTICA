@@ -1,0 +1,7 @@
+{
+  "candidate_id": "C0001",
+  "new_interval_ms": { "initTimeInMS": 5000, "lengthInMS": 6000 },
+  "new_state": "segmento",
+  "author": "María González",
+  "reason": "Ampliación a 6000 ms para incluir cierre de frase y pausa final"
+}
