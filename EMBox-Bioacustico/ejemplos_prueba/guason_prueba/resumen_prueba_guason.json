@@ -1,0 +1,93 @@
+{
+  "duration_ms": 306027,
+  "sha256": "c4f4e9c092931ba74b5e8e0ed3f19d949a0f20dd6b0b9b44b03d54172141c50f",
+  "channels": 2,
+  "sample_rate_hz": 48000,
+  "baseline_f0_median_hz": {
+    "median": 130.438,
+    "mad": 4.592,
+    "scale": 8.0,
+    "sample_count": 4,
+    "unit": "Hz",
+    "family": "prosodia"
+  },
+  "baseline_rms_dbfs": {
+    "median": -32.7683,
+    "mad": 2.0367,
+    "scale": 3.0195,
+    "sample_count": 4,
+    "unit": "dBFS",
+    "family": "energia"
+  },
+  "windows_total": 612,
+  "quality_counts": {
+    "INSUFICIENTE": 281,
+    "MEDIA": 294,
+    "ALTA": 37
+  },
+  "clipping_windows": 0,
+  "null_f0_windows": 281,
+  "alerts_total": 193,
+  "top_5_alerts": [
+    {
+      "candidate_id": "C0126",
+      "start_ms": 241000,
+      "end_ms": 243000,
+      "summary": "F0 +162 Hz sobre línea base",
+      "quality": "MEDIA",
+      "convergence_families": 1,
+      "convergence_score": 20.265,
+      "f0_median_hz": 292.558,
+      "rms_dbfs": -26.5686,
+      "cpp_db": 6.9396
+    },
+    {
+      "candidate_id": "C0064",
+      "start_ms": 141000,
+      "end_ms": 143500,
+      "summary": "F0 +144 Hz sobre línea base",
+      "quality": "ALTA",
+      "convergence_families": 1,
+      "convergence_score": 17.956,
+      "f0_median_hz": 274.083,
+      "rms_dbfs": -26.4427,
+      "cpp_db": 7.7651
+    },
+    {
+      "candidate_id": "C0178",
+      "start_ms": 281000,
+      "end_ms": 283500,
+      "summary": "F0 +192 Hz sobre línea base",
+      "quality": "MEDIA",
+      "convergence_families": 2,
+      "convergence_score": 17.192,
+      "f0_median_hz": 322.025,
+      "rms_dbfs": -26.2748,
+      "cpp_db": 7.3247
+    },
+    {
+      "candidate_id": "C0127",
+      "start_ms": 241500,
+      "end_ms": 243500,
+      "summary": "F0 +182 Hz sobre línea base · Nivel +13.1 dBFS",
+      "quality": "MEDIA",
+      "convergence_families": 2,
+      "convergence_score": 16.907,
+      "f0_median_hz": 312.234,
+      "rms_dbfs": -19.6991,
+      "cpp_db": 6.5231
+    },
+    {
+      "candidate_id": "C0062",
+      "start_ms": 139000,
+      "end_ms": 141000,
+      "summary": "F0 +216 Hz sobre línea base · Tensión vocal alta",
+      "quality": "MEDIA",
+      "convergence_families": 2,
+      "convergence_score": 16.579,
+      "f0_median_hz": 346.54,
+      "rms_dbfs": -27.5928,
+      "cpp_db": 5.1151
+    }
+  ]
+}
