@@ -1,4 +1,22 @@
-"""Motor bioacústico especializado (5 familias, 4 indicadores compuestos, calibración calmada y trazabilidad)."""
+"""Motor bioacústico especializado de EMBox-Bioacústico.
+
+Implementa:
+- 5 familias bioacústicas reproducibles mediante Parselmouth/Praat y SciPy:
+  1. Prosodia (F0 mediana, rango en semitonos, pendiente, IQR).
+  2. Energía digital (rms_dbfs relativo, variabilidad RMS).
+  3. Calidad vocal (HNR, CPPS, jitter y shimmer condicionados a voiced_ratio >= 0.80).
+  4. Espectro y tracto vocal condicionado (centroide, pendiente espectral, balance,
+     y formantes F1–F3 condicionados a voiced_ratio >= 0.65).
+  5. Temporalidad e interacción (baja energía, sonoridad, pausas intra-habla,
+     latencia de respuesta, velocidad del habla y tasa de articulación).
+- 3 indicadores compuestos explicables (sin estimador ni clasificador de emociones):
+  1. Índice de Convergencia Multivariada.
+  2. Índices Exploratorios por Dimensión Vocal + tendencia sostenida por bloques.
+  3. Índice de Confiabilidad y Calidad del Segmento (ALTA / MEDIA / INSUFICIENTE).
+- Calibración asistida de línea base en estado calmado (>= 4000 ms) con Mediana y MAD.
+- Foco exclusivo en el sujeto de interés mostrando siempre la pregunta previa.
+- Trazabilidad versionada e inmutable ante ajustes de bordes (ej. 5–10 s -> 5–11 s).
+"""
 
 from __future__ import annotations
 
@@ -16,10 +34,10 @@ import soundfile as sf
 from parselmouth.praat import call
 from scipy.signal import stft
 
-from . import PLUGIN_NAME, __version__
+from . import PLUGIN_NAME, SCHEMA_VERSION, __version__
 from .models import (
     AUDIO_ORIGINS,
-    SCHEMA_VERSION,
+    SCANS_CBCA_GUIDE,
     STATE_TO_COLOR,
     VALID_STATES,
     AnalysisConfig,
@@ -30,9 +48,8 @@ from .models import (
     sha256_file,
 )
 
-# Diccionario de las 5 familias bioacústicas
+# Diccionario completo de las 5 familias bioacústicas (incluyendo F1–F3 condicionados de Tabla 3)
 FEATURE_SPECS: dict[str, tuple[str, str, str]] = {
-    # (unidad, familia, descripcion)
     "f0_median_hz": ("Hz", "prosodia", "Mediana de frecuencia fundamental F0 en cuadros periódicos"),
     "f0_range_st": ("semitonos", "prosodia", "Rango tonal robusto 12·log2(p90/p10) en semitonos"),
     "f0_slope_st_sec": ("semitonos/s", "prosodia", "Pendiente lineal del contorno F0 sonoro sin interpolar huecos"),
@@ -46,6 +63,9 @@ FEATURE_SPECS: dict[str, tuple[str, str, str]] = {
     "centroid_hz": ("Hz", "espectro", "Centroide espectral mediano STFT en cuadros activos"),
     "spectral_tilt_db_oct": ("dB/octava", "espectro", "Pendiente espectral log2(f) en banda 500–4000 Hz"),
     "low_high_db": ("dB", "espectro", "Balance espectral 50–1000 Hz vs. 1000–5000 Hz"),
+    "f1_median_hz": ("Hz", "espectro", "Primer formante F1 mediano en cuadros periódicos (voiced_ratio >= 0.65)"),
+    "f2_median_hz": ("Hz", "espectro", "Segundo formante F2 mediano en cuadros periódicos (voiced_ratio >= 0.65)"),
+    "f3_median_hz": ("Hz", "espectro", "Tercer formante F3 mediano en cuadros periódicos (voiced_ratio >= 0.65)"),
     "low_energy_ratio": ("proporcion", "temporalidad", "Proporción de cuadros bajo umbral de energía digital"),
     "voiced_ratio": ("proporcion", "temporalidad", "Proporción de cuadros con periodicidad vocal detectada"),
     "pause_ratio": ("proporcion", "temporalidad", "Fracción temporal en pausas intra-habla >= umbral τ"),
@@ -64,18 +84,21 @@ SCALE_FLOORS: dict[str, float] = {
     "centroid_hz": 200.0,
     "spectral_tilt_db_oct": 2.0,
     "low_high_db": 3.0,
+    "f1_median_hz": 45.0,
+    "f2_median_hz": 120.0,
+    "f3_median_hz": 180.0,
     "low_energy_ratio": 0.10,
     "pause_ratio": 0.08,
 }
 
 # Límites interpretativos obligatorios en todo reporte
 STANDARD_LIMITATIONS: list[str] = [
-    "Herramienta de apoyo bioacústico trazable para especialistas humanos; no es detector de mentiras ni diagnóstico emocional.",
-    "Los índices compuestos (Activación, Tensión vocal, Fluidez y Convergencia) son descriptivos/exploratorios respecto de la referencia individual, nunca probabilidades de emoción.",
+    "Herramienta de apoyo bioacústico trazable para especialistas humanos; no es detector de mentiras ni clasificador emocional.",
+    "Los índices compuestos (Convergencia Multivariada, Exploratorios por Dimensión y Confiabilidad) son descriptivos respecto de la línea base individual.",
     "El nivel digital se expresa estrictamente en dBFS relativo y no equivale a presión sonora calibrada (dB SPL).",
-    "Jitter y shimmer en habla conectada se condicionan a voiced_ratio >= 0.80 y deben interpretarse con cautela fonética.",
+    "Jitter y shimmer se condicionan a voiced_ratio >= 0.80, y formantes F1–F3 a voiced_ratio >= 0.65.",
     "Toda medición inválida o indefinida se conserva como null con motivo explícito, jamás sustituida por 0.0.",
-    "La valencia afectiva tiene baja confiabilidad sólo en audio y exige cruce multicanal con el canal verbal y facial en EMBox.",
+    "La valencia afectiva tiene baja confiabilidad sólo en audio y exige contraste multicanal con contenido verbal, rostro y criterio humano (SCAnS / CBCA).",
 ]
 
 
@@ -91,15 +114,10 @@ def load_audio(
         raise BioacousticError(
             f"audio_origin inválido '{audio_origin}'. Use 'original' o 'eq_derived'.",
             error_code="INVALID_AUDIO_ORIGIN",
-            http_status=400,
         )
     p = Path(path)
     if not p.is_file():
-        raise BioacousticError(
-            f"No existe el archivo de audio: {p}",
-            error_code="FILE_NOT_FOUND",
-            http_status=404,
-        )
+        raise BioacousticError(f"No existe el archivo de audio: {p}", error_code="FILE_NOT_FOUND")
     p = p.resolve()
     decoder = "libsndfile"
     try:
@@ -131,13 +149,11 @@ def load_audio(
                 raise BioacousticError(
                     "Formato de audio no soportado por libsndfile y FFmpeg no está instalado.",
                     error_code="UNSUPPORTED_AUDIO_FORMAT",
-                    http_status=422,
                 ) from exc
             if proc.returncode != 0:
                 raise BioacousticError(
                     f"FFmpeg no pudo decodificar el audio: {proc.stderr[-300:]}",
                     error_code="DECODE_FAILED",
-                    http_status=422,
                 )
             values, sr = sf.read(str(decoded), dtype="float64", always_2d=True)
             decoder = "ffmpeg_pcm_f32le_unnormalized"
@@ -146,20 +162,14 @@ def load_audio(
         raise BioacousticError(
             f"El audio tiene {values.shape[1]} canal(es); canal solicitado ({channel}) fuera de rango.",
             error_code="INVALID_CHANNEL",
-            http_status=400,
         )
     if sr < 8000 or len(values) < int(sr * 0.5):
         raise BioacousticError(
             "El audio debe tener al menos 0.5 s de duración y muestreo >= 8000 Hz.",
             error_code="AUDIO_TOO_SHORT",
-            http_status=422,
         )
     if not np.isfinite(values).all():
-        raise BioacousticError(
-            "El archivo contiene muestras no finitas (NaN/Inf).",
-            error_code="CORRUPT_AUDIO",
-            http_status=422,
-        )
+        raise BioacousticError("El archivo contiene muestras no finitas (NaN/Inf).", error_code="CORRUPT_AUDIO")
 
     duration_sec = len(values) / float(sr)
     duration_ms = int(round(duration_sec * 1000.0))
@@ -192,8 +202,7 @@ def detect_intra_pauses(
     offset_ms: int = 0,
 ) -> dict[str, Any]:
     """Detecta pausas intra-habla >= pause_min_ms excluyendo silencios de borde."""
-    n = len(frame_db)
-    if n == 0:
+    if len(frame_db) == 0:
         return {"pause_count": 0, "pause_total_ms": 0, "pause_ratio": None, "pause_intervals_ms": []}
 
     active_mask = frame_db >= silence_dbfs
@@ -211,14 +220,12 @@ def detect_intra_pauses(
         if not active_mask[i]:
             if run_start is None:
                 run_start = i
-        else:
-            if run_start is not None:
-                dur_ms = int(round((i - run_start) * frame_step_sec * 1000.0))
-                if dur_ms >= pause_min_ms:
-                    s_ms = offset_ms + int(round(run_start * frame_step_sec * 1000.0))
-                    e_ms = s_ms + dur_ms
-                    pauses.append({"start_ms": s_ms, "end_ms": e_ms, "length_ms": dur_ms})
-                run_start = None
+        elif run_start is not None:
+            dur_ms = int(round((i - run_start) * frame_step_sec * 1000.0))
+            if dur_ms >= pause_min_ms:
+                s_ms = offset_ms + int(round(run_start * frame_step_sec * 1000.0))
+                pauses.append({"start_ms": s_ms, "end_ms": s_ms + dur_ms, "length_ms": dur_ms})
+            run_start = None
 
     total_pause_ms = sum(p["length_ms"] for p in pauses)
     span_ms = span_frames * frame_step_sec * 1000.0
@@ -234,63 +241,66 @@ def detect_intra_pauses(
 def _compute_cpps_praat(sound: parselmouth.Sound, cfg: AnalysisConfig) -> tuple[float | None, str | None]:
     """Calcula CPPS (Cepstral Peak Prominence Smoothed) vía Praat PowerCepstrogram."""
     try:
-        cepstrogram = call(
-            sound,
-            "To PowerCepstrogram",
-            cfg.pitch_floor_hz,
-            0.002,
-            5000.0,
-            50.0,
-        )
-        cpps = call(
-            cepstrogram,
-            "Get CPPS",
-            False,
-            0.02,
-            0.0005,
-            cfg.pitch_floor_hz,
-            min(cfg.pitch_ceiling_hz, 330.0),
-            0.05,
-            "Parabolic",
-            0.001,
-            0.0,
-            "Straight",
-            "Robust",
-        )
-        val = finite_or_none(cpps, 4)
-        if val is None:
-            return None, "CPPS no finito devuelto por Praat."
-        return val, None
+        cepstrogram = call(sound, "To PowerCepstrogram", cfg.pitch_floor_hz, 0.002, 5000.0, 50.0)
+        for smooth_arg in (False, "no"):
+            try:
+                cpps = call(
+                    cepstrogram,
+                    "Get CPPS",
+                    smooth_arg,
+                    0.02,
+                    0.0005,
+                    cfg.pitch_floor_hz,
+                    min(cfg.pitch_ceiling_hz, 330.0),
+                    0.05,
+                    "Parabolic",
+                    0.001,
+                    0.0,
+                    "Straight",
+                    "Robust",
+                )
+                val = finite_or_none(cpps, 4)
+                if val is not None:
+                    return val, None
+            except parselmouth.PraatError:
+                continue
+        return None, "CPPS indefinido en el segmento."
     except parselmouth.PraatError as exc:
-        # Intento con firma alternativa de Praat (versiones antiguas/nuevas)
-        try:
-            cepstrogram = call(
-                sound,
-                "To PowerCepstrogram",
-                cfg.pitch_floor_hz,
-                0.002,
-                5000.0,
-                50.0,
-            )
-            cpps = call(
-                cepstrogram,
-                "Get CPPS",
-                "no",
-                0.02,
-                0.0005,
-                cfg.pitch_floor_hz,
-                min(cfg.pitch_ceiling_hz, 330.0),
-                0.05,
-                "Parabolic",
-                0.001,
-                0.0,
-                "Straight",
-                "Robust",
-            )
-            val = finite_or_none(cpps, 4)
-            return (val, None) if val is not None else (None, "CPPS indefinido.")
-        except parselmouth.PraatError:
-            return None, f"CPPS no disponible en segmento: {str(exc).strip()[:120]}"
+        return None, f"CPPS no disponible en segmento: {str(exc).strip()[:120]}"
+
+
+def _compute_conditioned_formants(
+    sound: parselmouth.Sound,
+    f0_times: np.ndarray,
+    cfg: AnalysisConfig,
+    sr: int,
+) -> tuple[dict[str, float | None], str | None]:
+    """Extrae F1–F3 medianos sólo sobre cuadros periódicos sonoros (Tabla 3 del Informe 2)."""
+    out: dict[str, float | None] = {"f1_median_hz": None, "f2_median_hz": None, "f3_median_hz": None}
+    if len(f0_times) < 5:
+        return out, "Menos de 5 cuadros periódicos para estimar formantes F1–F3."
+    nyquist_cap = min(cfg.formant_max_hz, (sr / 2.0) * 0.92)
+    if nyquist_cap < 3200.0:
+        return out, f"Frecuencia de muestreo ({sr} Hz) insuficiente para formantes hasta F3."
+    try:
+        formant = call(sound, "To Formant (burg)", 0.0, 5, float(nyquist_cap), 0.025, 50.0)
+        sample_times = f0_times[:: max(1, len(f0_times) // 40)]
+        vals: dict[int, list[float]] = {1: [], 2: [], 3: []}
+        for t in sample_times:
+            t_f = float(t)
+            for idx in (1, 2, 3):
+                try:
+                    hz = float(call(formant, "Get value at time", idx, t_f, "hertz", "Linear"))
+                    if math.isfinite(hz) and 80.0 <= hz <= nyquist_cap:
+                        vals[idx].append(hz)
+                except parselmouth.PraatError:
+                    continue
+        for idx, key in ((1, "f1_median_hz"), (2, "f2_median_hz"), (3, "f3_median_hz")):
+            if len(vals[idx]) >= 3:
+                out[key] = finite_or_none(np.median(vals[idx]), 2)
+        return out, None
+    except parselmouth.PraatError as exc:
+        return out, f"Formantes no disponibles en segmento: {str(exc).strip()[:120]}"
 
 
 def extract_segment(
@@ -349,9 +359,8 @@ def extract_segment(
     else:
         frame_db = np.array([], dtype=np.float64)
         pauses_info = {"pause_count": 0, "pause_total_ms": 0, "pause_ratio": None, "pause_intervals_ms": []}
-        invalid_reasons["low_energy_ratio"] = "Ventana inferior a 25 ms."
-        invalid_reasons["rms_variability_db"] = "Ventana inferior a 25 ms."
-        invalid_reasons["pause_ratio"] = "Ventana inferior a 25 ms."
+        for k in ("low_energy_ratio", "rms_variability_db", "pause_ratio"):
+            invalid_reasons[k] = "Ventana inferior a 25 ms."
 
     sound = parselmouth.Sound(y, sampling_frequency=sr)
     all_f0 = np.array([], dtype=np.float64)
@@ -418,7 +427,7 @@ def extract_segment(
         if cpps_err:
             invalid_reasons["cpp_db"] = cpps_err
 
-        # Jitter y shimmer: estrictamente condicionados a alta periodicidad (voiced_ratio >= 0.80)
+        # Jitter y shimmer: condicionados a alta periodicidad (voiced_ratio >= 0.80)
         if voiced_ratio >= cfg.perturbation_min_voiced_ratio and duration_sec >= 0.5:
             try:
                 pp = call(sound, "To PointProcess (periodic, cc)", cfg.pitch_floor_hz, cfg.pitch_ceiling_hz)
@@ -436,6 +445,18 @@ def extract_segment(
             msg = f"Perturbación restringida: requiere voiced_ratio >= {cfg.perturbation_min_voiced_ratio:.2f} (actual {voiced_ratio:.2f})."
             invalid_reasons["jitter_local_pct"] = msg
             invalid_reasons["shimmer_local_pct"] = msg
+
+        # Formantes F1–F3 condicionados (Tabla 3 del Informe 2: voiced_ratio >= 0.65)
+        if voiced_ratio >= cfg.formant_min_voiced_ratio and clip_ratio < cfg.clipping_limit:
+            f_vals, f_err = _compute_conditioned_formants(sound, f0_times, cfg, sr)
+            measures.update(f_vals)
+            if f_err:
+                for fk in ("f1_median_hz", "f2_median_hz", "f3_median_hz"):
+                    invalid_reasons[fk] = f_err
+        else:
+            msg = f"Formantes condicionados requieren voiced_ratio >= {cfg.formant_min_voiced_ratio:.2f} (actual {voiced_ratio:.2f})."
+            for fk in ("f1_median_hz", "f2_median_hz", "f3_median_hz"):
+                invalid_reasons[fk] = msg
 
     # Familia Espectro (STFT Hann 25 ms sin padding)
     if len(y) >= width and len(frame_db) > 0 and clip_ratio < cfg.clipping_limit:
@@ -475,12 +496,12 @@ def extract_segment(
         if val is None:
             invalid_reasons.setdefault(key, "Medición indefinida o segmento sin cobertura/calidad suficiente.")
 
-    # Indicador #3: Índice de Confiabilidad / Calidad del Segmento
+    # Indicador 3: Confiabilidad y Calidad del Segmento
     non_null_count = sum(1 for v in measures.values() if v is not None)
     non_null_cov = round(non_null_count / len(measures), 4)
     if not eligible or clip_ratio >= cfg.clipping_limit:
         quality_level = "INSUFICIENTE"
-    elif audio_origin == "eq_derived" or voiced_ratio < 0.65 or non_null_cov < 0.70 or clip_ratio >= 0.002:
+    elif audio_origin == "eq_derived" or voiced_ratio < 0.65 or non_null_cov < 0.65 or clip_ratio >= 0.002:
         quality_level = "MEDIA"
     else:
         quality_level = "ALTA"
@@ -536,7 +557,6 @@ def _interval_belongs_to_subject(
                 f"El rango incluye voz de otro hablante ({t['speaker_id']} / {t['role']}, turno {t['turn_id']}), no del sujeto de interés ({subject_id}).",
             )
 
-    # Verificar que los turnos del sujeto cubran la casi totalidad del rango (tolerancia 150 ms)
     covered_ms = 0
     for t in overlapping:
         s = max(start_ms, t["start_ms"])
@@ -548,113 +568,132 @@ def _interval_belongs_to_subject(
     return True, None
 
 
-def suggest_calm_candidates(
+def _find_previous_context(
+    start_ms: int,
+    end_ms: int,
+    turns_data: dict[str, Any] | None,
+    subject_id: str | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Localiza el turno actual del sujeto de interés y la pregunta/contexto inmediatamente previo."""
+    if not turns_data or not turns_data.get("turns"):
+        return None, None
+    turns = turns_data["turns"]
+    overlapping = [t for t in turns if t["start_ms"] < end_ms and start_ms < t["end_ms"]]
+    if subject_id:
+        subj_ov = [t for t in overlapping if t["speaker_id"] == subject_id]
+        current = subj_ov[0] if subj_ov else (overlapping[0] if overlapping else None)
+    else:
+        current = overlapping[0] if overlapping else None
+
+    prev_ctx: dict[str, Any] | None = None
+    if current:
+        pq_id = current.get("parent_question_id")
+        if pq_id:
+            matched = next((t for t in turns if t["turn_id"] == pq_id), None)
+            if matched:
+                prev_ctx = matched
+        if prev_ctx is None:
+            prior = [t for t in turns if t["end_ms"] <= current["start_ms"] + 50 and t["turn_id"] != current["turn_id"]]
+            if prior:
+                questions = [t for t in prior if t["role"] == "interviewer" or t["turn_type"] == "question"]
+                prev_ctx = questions[-1] if questions else prior[-1]
+    else:
+        prior = [t for t in turns if t["end_ms"] <= start_ms + 50]
+        if prior:
+            questions = [t for t in prior if t["role"] == "interviewer" or t["turn_type"] == "question"]
+            prev_ctx = questions[-1] if questions else prior[-1]
+
+    if prev_ctx is None:
+        return current, None
+
+    return current, {
+        "turn_id": prev_ctx["turn_id"],
+        "speaker_id": prev_ctx["speaker_id"],
+        "role": prev_ctx["role"],
+        "turn_type": prev_ctx["turn_type"],
+        "start_ms": prev_ctx["start_ms"],
+        "end_ms": prev_ctx["end_ms"],
+        "text": prev_ctx["text"],
+    }
+
+
+def suggest_calm_windows(
     y: np.ndarray,
     sr: int,
     cfg: AnalysisConfig,
     *,
-    audio_origin: str = "original",
     turns_data: dict[str, Any] | None = None,
     subject_id: str | None = None,
-    min_duration_ms: int = 4000,
-    top_k: int = 5,
+    candidate_sec: float = 4.0,
 ) -> list[dict[str, Any]]:
-    """Asistente de calibración: busca tramos estables/calmados (>= 4 s) del sujeto de interés.
-
-    Nunca presupone que los primeros segundos del audio son neutrales.
-    """
-    duration_ms = int(round(len(y) / float(sr) * 1000.0))
+    """Asistente que sugiere candidatos en estado calmado (sin asumir neutralidad inicial)."""
+    cfg.validate(sr)
+    duration_sec = len(y) / float(sr)
     resolved_subject = _resolve_subject_id(turns_data, subject_id)
 
-    # Regiones elegibles para buscar tramos calmados
-    search_regions: list[tuple[int, int, str | None]] = []
-    if turns_data and resolved_subject:
-        for t in turns_data.get("turns", []):
-            if t["speaker_id"] == resolved_subject and not t.get("overlap"):
-                if (t["end_ms"] - t["start_ms"]) >= min_duration_ms:
-                    search_regions.append((t["start_ms"], t["end_ms"], t["turn_id"]))
-    else:
-        search_regions.append((0, duration_ms, None))
+    samples: list[dict[str, Any]] = []
+    step_sec = 1.0
+    t = 0.0
+    while t + candidate_sec <= duration_sec + 1e-6:
+        s_ms = int(round(t * 1000.0))
+        e_ms = int(round((t + candidate_sec) * 1000.0))
+        t += step_sec
 
-    if not search_regions:
+        if turns_data and resolved_subject:
+            ok, _ = _interval_belongs_to_subject(s_ms, e_ms, turns_data, resolved_subject)
+            if not ok:
+                continue
+
+        s_idx = int(round((s_ms / 1000.0) * sr))
+        e_idx = int(round((e_ms / 1000.0) * sr))
+        seg = extract_segment(y[s_idx:e_idx], sr, cfg, offset_ms=s_ms)
+        m = seg["measures"]
+        if not seg["quality"]["eligible"] or m["f0_median_hz"] is None or m["rms_dbfs"] is None:
+            continue
+        samples.append(
+            {
+                "initTimeInMS": s_ms,
+                "lengthInMS": e_ms - s_ms,
+                "start_ms": s_ms,
+                "end_ms": e_ms,
+                "f0_median_hz": m["f0_median_hz"],
+                "f0_range_st": m["f0_range_st"] or 0.0,
+                "rms_dbfs": m["rms_dbfs"],
+                "voiced_ratio": m["voiced_ratio"] or 0.0,
+                "hnr_db": m["hnr_db"] or 0.0,
+            }
+        )
+
+    if not samples:
         return []
 
-    raw_candidates: list[dict[str, Any]] = []
-    block_ms = max(min_duration_ms, int(round(2.0 * cfg.window_sec * 1000.0)))
-    step_ms = 1000
-
-    for reg_start, reg_end, turn_id in search_regions:
-        cur = reg_start
-        while cur + block_ms <= reg_end:
-            s_idx = int(round(cur / 1000.0 * sr))
-            e_idx = int(round((cur + block_ms) / 1000.0 * sr))
-            seg = extract_segment(y[s_idx:e_idx], sr, cfg, audio_origin=audio_origin, offset_ms=cur)
-            m = seg["measures"]
-            q = seg["quality"]
-            if q["eligible"] and m["f0_median_hz"] is not None and m["rms_dbfs"] is not None:
-                raw_candidates.append(
-                    {
-                        "initTimeInMS": cur,
-                        "lengthInMS": block_ms,
-                        "start_ms": cur,
-                        "end_ms": cur + block_ms,
-                        "turn_id": turn_id,
-                        "f0_median_hz": m["f0_median_hz"],
-                        "f0_range_st": m["f0_range_st"] if m["f0_range_st"] is not None else 6.0,
-                        "rms_dbfs": m["rms_dbfs"],
-                        "rms_variability_db": m["rms_variability_db"] if m["rms_variability_db"] is not None else 6.0,
-                        "hnr_db": m["hnr_db"],
-                        "cpp_db": m["cpp_db"],
-                        "voiced_ratio": q["voiced_ratio"],
-                        "quality": q["level"],
-                    }
-                )
-            cur += step_ms
-
-    if not raw_candidates:
-        return []
-
-    # Referencia global para penalizar picos altos (ej. gritos o alteración al inicio)
-    f0_vals = np.array([c["f0_median_hz"] for c in raw_candidates], dtype=float)
-    rms_vals = np.array([c["rms_dbfs"] for c in raw_candidates], dtype=float)
-    f0_p35 = float(np.percentile(f0_vals, 35))
-    rms_p35 = float(np.percentile(rms_vals, 35))
+    med_f0 = float(np.median([s["f0_median_hz"] for s in samples]))
+    med_rms = float(np.median([s["rms_dbfs"] for s in samples]))
 
     scored: list[dict[str, Any]] = []
-    for c in raw_candidates:
-        # Menor rango tonal + menor variabilidad RMS + F0/RMS moderados-bajos + alta sonoridad = más calmado
-        f0_excess = max(0.0, (c["f0_median_hz"] - f0_p35) / 25.0)
-        rms_excess = max(0.0, (c["rms_dbfs"] - rms_p35) / 4.0)
-        range_pen = c["f0_range_st"] / 4.0
-        var_pen = c["rms_variability_db"] / 4.0
-        voiced_bonus = (c["voiced_ratio"] or 0.0) * 2.0
-        penalty = range_pen + var_pen + f0_excess * 1.3 + rms_excess * 1.1
-        stability_score = max(0.0, min(100.0, round(100.0 * math.exp(-penalty / 4.0) * (0.7 + 0.3 * min(1.0, voiced_bonus / 1.6)), 1)))
-        entry = dict(c)
-        entry["stability_score"] = stability_score
-        entry["reason"] = (
-            f"Estabilidad {stability_score:.0f}/100 · F0 {c['f0_median_hz']:.1f} Hz "
-            f"(rango {c['f0_range_st']:.1f} st) · RMS {c['rms_dbfs']:.1f} dBFS · Calidad {c['quality']}"
+    for s in samples:
+        f0_dev_st = abs(12.0 * np.log2(max(s["f0_median_hz"], 1.0) / max(med_f0, 1.0)))
+        rms_dev = abs(s["rms_dbfs"] - med_rms)
+        calm_score = round(100.0 / (1.0 + 0.6 * f0_dev_st + 0.4 * s["f0_range_st"] + 0.15 * rms_dev), 1)
+        s["calm_score"] = calm_score
+        s["reason"] = (
+            f"F0 estable ({s['f0_median_hz']:.0f} Hz, rango {s['f0_range_st']:.1f} st), "
+            f"sonoridad {s['voiced_ratio']:.0%}"
         )
-        scored.append(entry)
+        scored.append(s)
 
-    scored.sort(key=lambda x: (-x["stability_score"], x["f0_range_st"], x["start_ms"]))
-
-    # Filtrar candidatos redundantes muy solapados (> 50 %)
+    scored.sort(key=lambda x: (-x["calm_score"], x["start_ms"]))
     selected: list[dict[str, Any]] = []
     for cand in scored:
-        if any(
-            min(cand["end_ms"], s["end_ms"]) - max(cand["start_ms"], s["start_ms"]) > 0.5 * cand["lengthInMS"]
-            for s in selected
-        ):
+        if any(cand["start_ms"] < ex["end_ms"] and ex["start_ms"] < cand["end_ms"] for ex in selected):
             continue
         selected.append(cand)
-        if len(selected) >= top_k:
+        if len(selected) >= 5:
             break
     return selected
 
 
-def calibrate_baseline(
+def build_baseline(
     y: np.ndarray,
     sr: int,
     cfg: AnalysisConfig,
@@ -663,238 +702,103 @@ def calibrate_baseline(
     audio_meta: dict[str, Any],
     turns_data: dict[str, Any] | None = None,
     subject_id: str | None = None,
-    author: str = "",
-    reason: str = "",
+    confirmed_by: str = "Especialista",
+    confirmation_note: str = "Tramo en estado calmado confirmado manualmente",
     baseline_id: str = "BL-0001",
     baseline_version: int = 1,
-    previous_baseline_version: int | None = None,
 ) -> dict[str, Any]:
-    """Calibra línea base robusta (Mediana/MAD) en estado calmado con 1 o múltiples rangos (>= 4000 ms)."""
+    """Construye referencia robusta (Mediana y MAD) sobre tramos calmados del sujeto de interés."""
     cfg.validate(sr)
-    if not isinstance(ranges_raw, list) or len(ranges_raw) == 0:
-        raise BioacousticError(
-            "Debe enviar al menos un rango en 'ranges_ms' para calibrar la línea base.",
-            error_code="INSUFFICIENT_DURATION",
-            http_status=422,
-        )
+    if not ranges_raw:
+        raise BioacousticError("Debe especificar al menos un rango en estado calmado.", error_code="EMPTY_BASELINE")
 
     duration_ms = audio_meta["duration_ms"]
-    normalized_ranges = [
-        normalize_interval_ms(r, duration_ms=duration_ms, label=f"rango de línea base #{i+1}")
-        for i, r in enumerate(ranges_raw)
-    ]
-    normalized_ranges.sort(key=lambda r: (r["start_ms"], r["end_ms"]))
+    audio_origin = audio_meta.get("audio_origin", "original")
+    resolved_subject = _resolve_subject_id(turns_data, subject_id)
+    single_speaker = turns_data is None
 
-    # Verificar que no existan rangos duplicados o solapados entre sí
-    merged_check: list[dict[str, int]] = []
-    for r in normalized_ranges:
-        if merged_check and r["start_ms"] < merged_check[-1]["end_ms"]:
-            raise BioacousticError(
-                f"Los rangos de línea base se solapan ({merged_check[-1]['end_ms']} ms > {r['start_ms']} ms).",
-                error_code="INVALID_INTERVAL",
-                http_status=422,
-            )
-        merged_check.append(r)
-
-    total_selected_ms = sum(r["lengthInMS"] for r in normalized_ranges)
-    if total_selected_ms < 4000:
+    normalized_ranges = [normalize_interval_ms(r, duration_ms=duration_ms) for r in ranges_raw]
+    total_ms = sum(r["length_ms"] for r in normalized_ranges)
+    if total_ms < cfg.baseline_min_total_ms:
         raise BioacousticError(
-            f"La selección total dura {total_selected_ms} ms; se requieren al menos 4000 ms de voz del sujeto de interés en estado calmado.",
-            error_code="INSUFFICIENT_DURATION",
-            http_status=422,
+            f"La línea base calmada suma {total_ms} ms; se requieren al menos {cfg.baseline_min_total_ms} ms.",
+            error_code="BASELINE_TOO_SHORT",
         )
 
-    resolved_subject = _resolve_subject_id(turns_data, subject_id)
-    speaker_verified = False
-    warnings: list[str] = []
-
-    if turns_data and resolved_subject:
+    if not single_speaker and resolved_subject:
         for r in normalized_ranges:
             ok, err_msg = _interval_belongs_to_subject(r["start_ms"], r["end_ms"], turns_data, resolved_subject)
             if not ok:
                 raise BioacousticError(
-                    err_msg or "Rango no corresponde al sujeto de interés.",
-                    error_code="NOT_SUBJECT_OF_INTEREST",
-                    http_status=422,
+                    err_msg or "Rango no válido para el sujeto de interés.",
+                    error_code="NON_TARGET_SPEAKER",
                 )
-        speaker_verified = True
-    else:
-        warnings.append("Turnos verbales no provistos o sin rol verificado; speaker_verified=false.")
 
-    # Extraer subventanas no solapadas para construir Mediana y MAD robustos
-    block_ms = int(round(cfg.window_sec * 1000.0))
-    # Si hay rangos individuales más cortos que window_sec pero >= 1000 ms, usar subbloques de 1000 ms
-    if all(r["lengthInMS"] < block_ms for r in normalized_ranges) and min(r["lengthInMS"] for r in normalized_ranges) >= 1000:
-        block_ms = 1000
-
-    valid_parts: list[dict[str, float | None]] = []
-    total_valid_ms = 0
-    clipping_hits = 0
-    voiced_hits = 0
-    audio_origin = audio_meta.get("audio_origin", "original")
-
+    subwindows: list[dict[str, Any]] = []
     for r in normalized_ranges:
-        cur = r["start_ms"]
-        while cur + block_ms <= r["end_ms"]:
-            s_idx = int(round(cur / 1000.0 * sr))
-            e_idx = int(round((cur + block_ms) / 1000.0 * sr))
-            seg = extract_segment(y[s_idx:e_idx], sr, cfg, audio_origin=audio_origin, offset_ms=cur)
-            clip_r = seg["quality"]["clipping_ratio"] or 0.0
-            if clip_r >= cfg.clipping_limit:
-                clipping_hits += 1
-            if (seg["quality"]["voiced_ratio"] or 0.0) >= cfg.minimum_voiced_ratio:
-                voiced_hits += 1
+        s_sec = r["start_ms"] / 1000.0
+        e_sec = r["end_ms"] / 1000.0
+        dur = e_sec - s_sec
+        step = cfg.window_sec if dur >= cfg.window_sec * 2.0 else max(0.5, dur / 2.0)
+        cur = s_sec
+        while cur + min(cfg.window_sec, max(0.8, step)) <= e_sec + 1e-6:
+            w_end = min(e_sec, cur + cfg.window_sec)
+            if w_end - cur < 0.75:
+                break
+            s_idx = int(round(cur * sr))
+            e_idx = int(round(w_end * sr))
+            seg = extract_segment(y[s_idx:e_idx], sr, cfg, audio_origin=audio_origin, offset_ms=int(round(cur * 1000.0)))
             if seg["quality"]["eligible"]:
-                valid_parts.append(seg["measures"])
-                total_valid_ms += block_ms
-            cur += block_ms
+                subwindows.append(seg)
+            cur += step
 
-    if clipping_hits > 0 and len(valid_parts) < 2:
+    if len(subwindows) < 2:
         raise BioacousticError(
-            "Se detectó saturación digital (clipping) en la selección de línea base. Elija un tramo limpio.",
-            error_code="CLIPPING_DETECTED",
-            http_status=422,
-        )
-    if voiced_hits == 0:
-        raise BioacousticError(
-            "No se detectaron cuadros de voz periódica válidos en el tramo seleccionado.",
-            error_code="NO_VOICED_FRAMES",
-            http_status=422,
-        )
-    if len(valid_parts) < 2 or total_valid_ms < 4000:
-        raise BioacousticError(
-            f"La selección válida dura {total_valid_ms} ms ({len(valid_parts)} bloques válidos); se requieren al menos 4000 ms de voz del sujeto de interés en estado calmado.",
-            error_code="INSUFFICIENT_DURATION",
-            http_status=422,
+            "Los rangos calmados seleccionados no reúnen al menos 2 subventanas acústicas válidas.",
+            error_code="BASELINE_INSUFFICIENT_VOICED",
         )
 
-    statistics: dict[str, dict[str, Any]] = {}
+    stats: dict[str, dict[str, Any]] = {}
     for feat, floor in SCALE_FLOORS.items():
-        vals = [p[feat] for p in valid_parts if p.get(feat) is not None]
-        if len(vals) >= 2:
-            arr = np.asarray(vals, dtype=float)
-            med = float(np.median(arr))
-            mad = float(np.median(np.abs(arr - med)))
-            scale = max(1.4826 * mad, floor)
-            statistics[feat] = {
-                "median": finite_or_none(med, 4),
-                "mad": finite_or_none(mad, 4),
-                "scale": finite_or_none(scale, 4),
-                "scale_floor": floor,
-                "n_valid": len(vals),
-            }
+        vals = [sw["measures"][feat] for sw in subwindows if sw["measures"].get(feat) is not None]
+        if len(vals) < 2:
+            continue
+        arr = np.asarray(vals, dtype=float)
+        med = float(np.median(arr))
+        mad = float(np.median(np.abs(arr - med)))
+        scale = max(1.4826 * mad, floor)
+        stats[feat] = {
+            "median": finite_or_none(med, 4),
+            "mad": finite_or_none(mad, 4),
+            "scale": finite_or_none(scale, 4),
+            "sample_count": int(len(arr)),
+            "unit": FEATURE_SPECS[feat][0],
+            "family": FEATURE_SPECS[feat][1],
+        }
 
-    if "f0_median_hz" not in statistics or "rms_dbfs" not in statistics:
+    if "f0_median_hz" not in stats or "rms_dbfs" not in stats:
         raise BioacousticError(
-            "La selección carece de suficientes mediciones válidas de F0 y RMS para calibrar la línea base.",
-            error_code="NO_VOICED_FRAMES",
-            http_status=422,
+            "No fue posible calcular F0 o nivel digital válidos para la línea base.",
+            error_code="BASELINE_INSUFFICIENT_FEATURES",
         )
-
-    if audio_origin == "eq_derived":
-        warnings.append("Línea base calibrada sobre audio derivado (eq_derived); comparar sólo contra el mismo origen.")
-
-    valid_ratio = total_valid_ms / float(total_selected_ms)
-    if audio_origin == "original" and valid_ratio >= 0.75 and clipping_hits == 0:
-        quality = "ALTA"
-    elif valid_ratio >= 0.50:
-        quality = "MEDIA"
-    else:
-        quality = "INSUFICIENTE"
-
-    baseline_summary = {
-        "f0_median_hz": statistics["f0_median_hz"]["median"],
-        "f0_mad_hz": statistics["f0_median_hz"]["mad"],
-        "rms_dbfs_median": statistics["rms_dbfs"]["median"],
-        "rms_dbfs_mad": statistics["rms_dbfs"]["mad"],
-        "hnr_median_db": statistics["hnr_db"]["median"] if "hnr_db" in statistics else None,
-        "cpp_median_db": statistics["cpp_db"]["median"] if "cpp_db" in statistics else None,
-    }
-
-    ts = local_now_iso()
-    sec_str = f"{total_selected_ms / 1000.0:.1f}".replace(".", ",")
-    n_rng = len(normalized_ranges)
-    rng_word = "rango" if n_rng == 1 else "rangos"
-    history_entry = {
-        "action": "Línea base bioacústica actualizada" if baseline_version > 1 else "Línea base bioacústica calibrada",
-        "detail": f"{n_rng} {rng_word} ({sec_str} s) · v{baseline_version} · Calidad {quality}",
-        "author": author.strip() or "Especialista",
-        "reason": reason.strip() or "Calibración de estado calmado",
-        "timestamp": ts,
-    }
 
     return {
-        "status": "calibrated",
+        "schema_version": SCHEMA_VERSION,
         "baseline_id": baseline_id,
         "baseline_version": baseline_version,
-        "previous_baseline_version": previous_baseline_version,
         "subject_id": resolved_subject or "sujeto_unico",
-        "audio_path": audio_meta["path"],
+        "speaker_mode": "single_speaker_declared" if single_speaker else "turns_verbal_verified",
+        "method": "tramo_calmado_mediana_mad",
+        "confirmed_by": confirmed_by,
+        "confirmation_note": confirmation_note,
+        "created_at": local_now_iso(),
         "audio_sha256": audio_meta["sha256"],
         "audio_origin": audio_origin,
         "ranges_ms": normalized_ranges,
-        "subwindow_ms": block_ms,
-        "valid_subwindows": len(valid_parts),
-        "quality": quality,
-        "total_selected_ms": int(total_selected_ms),
-        "total_valid_ms": int(total_valid_ms),
-        "speaker_verified": speaker_verified,
-        "baseline_summary": baseline_summary,
-        "statistics": statistics,
-        "warnings": warnings,
-        "author": author.strip() or "Especialista",
-        "reason": reason.strip() or "Tramo calmado confirmado",
-        "created_at": ts,
-        "history_entry": history_entry,
+        "total_duration_ms": int(total_ms),
+        "valid_subwindows": len(subwindows),
+        "statistics": stats,
     }
-
-
-def _find_previous_context(
-    start_ms: int,
-    end_ms: int,
-    turns_data: dict[str, Any] | None,
-    subject_id: str | None,
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Encuentra el turno actual del sujeto y la pregunta / contexto precedente."""
-    if not turns_data:
-        return None, None
-    turns = turns_data.get("turns", [])
-    if not turns:
-        return None, None
-
-    turns_by_id = {t["turn_id"]: t for t in turns}
-    # Turno actual que más solapa con [start_ms, end_ms]
-    overlapping = [t for t in turns if t["start_ms"] < end_ms and start_ms < t["end_ms"]]
-    current_turn: dict[str, Any] | None = None
-    if overlapping:
-        # Priorizar el turno del sujeto con mayor solapamiento
-        subj_turns = [t for t in overlapping if not subject_id or t["speaker_id"] == subject_id]
-        pool = subj_turns or overlapping
-        current_turn = max(pool, key=lambda t: min(end_ms, t["end_ms"]) - max(start_ms, t["start_ms"]))
-
-    prev_turn: dict[str, Any] | None = None
-    if current_turn and current_turn.get("parent_question_id") in turns_by_id:
-        prev_turn = turns_by_id[current_turn["parent_question_id"]]
-    else:
-        ref_start = current_turn["start_ms"] if current_turn else start_ms
-        prior = [t for t in turns if t["end_ms"] <= ref_start + 50 and (current_turn is None or t["turn_id"] != current_turn["turn_id"])]
-        if prior:
-            # Preferir pregunta del entrevistador inmediatamente previa
-            interviewer_prior = [t for t in prior if t["role"] == "interviewer"]
-            prev_turn = interviewer_prior[-1] if interviewer_prior else prior[-1]
-
-    prev_ctx = None
-    if prev_turn:
-        prev_ctx = {
-            "turn_id": prev_turn["turn_id"],
-            "speaker_id": prev_turn["speaker_id"],
-            "role": prev_turn["role"],
-            "turn_type": prev_turn["turn_type"],
-            "text": prev_turn["text"],
-            "start_ms": prev_turn["start_ms"],
-            "end_ms": prev_turn["end_ms"],
-        }
-    return current_turn, prev_ctx
 
 
 def compute_turn_verbal_metrics(
@@ -902,7 +806,7 @@ def compute_turn_verbal_metrics(
     previous_context: dict[str, Any] | None,
     pauses_info: dict[str, Any],
 ) -> dict[str, Any]:
-    """Calcula latencia de respuesta, velocidad del habla y tasa de articulación sin duplicar ASR."""
+    """Calcula latencia de respuesta, velocidad del habla y tasa de articulación."""
     if not current_turn:
         return {
             "turn_id": None,
@@ -914,30 +818,24 @@ def compute_turn_verbal_metrics(
             "disfluency_count": None,
         }
 
-    dur_sec = max(0.001, current_turn["lengthInMS"] / 1000.0)
+    dur_sec = max(0.1, (current_turn["end_ms"] - current_turn["start_ms"]) / 1000.0)
     latency_ms: int | None = None
-    if previous_context is not None and previous_context.get("end_ms") is not None:
-        raw_lat = current_turn["start_ms"] - int(previous_context["end_ms"])
-        latency_ms = max(0, int(raw_lat))
+    if previous_context is not None:
+        latency_ms = max(0, int(current_turn["start_ms"] - int(previous_context["end_ms"])))
 
     wc = current_turn.get("word_count")
     sc = current_turn.get("syllable_count")
     pause_sec = (pauses_info.get("pause_total_ms") or 0) / 1000.0
     artic_sec = max(0.2, dur_sec - pause_sec)
 
-    speech_rate_wps = finite_or_none(wc / dur_sec, 3) if wc is not None else None
-    speech_rate_sps = finite_or_none(sc / dur_sec, 3) if sc is not None else None
-    articulation_rate_sps = finite_or_none(sc / artic_sec, 3) if sc is not None else None
-    disfluency_count = len(current_turn.get("disfluencies") or [])
-
     return {
         "turn_id": current_turn["turn_id"],
         "text": current_turn.get("text", ""),
         "response_latency_ms": latency_ms,
-        "speech_rate_wps": speech_rate_wps,
-        "speech_rate_sps": speech_rate_sps,
-        "articulation_rate_sps": articulation_rate_sps,
-        "disfluency_count": disfluency_count,
+        "speech_rate_wps": finite_or_none(wc / dur_sec, 3) if wc is not None else None,
+        "speech_rate_sps": finite_or_none(sc / dur_sec, 3) if sc is not None else None,
+        "articulation_rate_sps": finite_or_none(sc / artic_sec, 3) if sc is not None else None,
+        "disfluency_count": len(current_turn.get("disfluencies") or []),
     }
 
 
@@ -948,7 +846,7 @@ def evaluate_indicators(
     *,
     turn_metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Calcula desviaciones robustas y los 4 indicadores compuestos explicables."""
+    """Calcula desviaciones robustas y los 3 indicadores compuestos explicables (sin estimador de emociones)."""
     quality = seg["quality"]
     threshold = cfg.effective_threshold()
     if not quality["eligible"]:
@@ -965,11 +863,6 @@ def evaluate_indicators(
                 "vocal_tension_z": None,
                 "interactional_fluency_z": None,
                 "quality": quality["level"],
-                "supervised_port": {
-                    "status": "not_loaded",
-                    "arousal_pred": None,
-                    "valence_pred": None,
-                },
             },
         }
 
@@ -1002,7 +895,7 @@ def evaluate_indicators(
                 }
             )
 
-    # Indicador 1: Convergencia Multivariada
+    # Indicador 1: Índice de Convergencia Multivariada
     conv_families = len(triggered_families)
     conv_score = (
         finite_or_none(float(np.mean([abs(e["robust_deviation"]) for e in evidence])) * (1.0 + 0.25 * (conv_families - 1)), 3)
@@ -1026,14 +919,13 @@ def evaluate_indicators(
     tension_parts = [max(0.0, sign * zscores[f]) for f, sign in tension_terms if f in zscores]
     vocal_tension_z = finite_or_none(float(np.mean(np.clip(tension_parts, 0.0, 6.0))), 3) if tension_parts else None
 
-    # Indicador 2C: Cambio en Fluidez Interaccional (cuando hay correlación verbal)
+    # Indicador 2C: Fluidez Interaccional (cruce con turnos)
     fluency_parts: list[float] = []
     if "pause_ratio" in zscores:
         fluency_parts.append(max(0.0, zscores["pause_ratio"]))
     if turn_metrics:
         lat = turn_metrics.get("response_latency_ms")
         if lat is not None and lat > 0:
-            # Referencia exploratoria de latencia conversacional (~400 ms -> z descriptivo)
             fluency_parts.append(max(0.0, min(6.0, (lat - 350.0) / 350.0)))
         disf = turn_metrics.get("disfluency_count")
         if disf is not None and disf > 0:
@@ -1052,22 +944,16 @@ def evaluate_indicators(
             "vocal_tension_z": vocal_tension_z,
             "interactional_fluency_z": interactional_fluency_z,
             "quality": quality["level"],
-            "supervised_port": {
-                "status": "not_loaded",
-                "arousal_pred": None,
-                "valence_pred": None,
-            },
         },
     }
 
 
-def _build_popover_summary(
+def _build_candidate_summary(
     evidence: list[dict[str, Any]],
     indicators: dict[str, Any],
     turn_metrics: dict[str, Any],
     previous_context: dict[str, Any] | None,
 ) -> str:
-    """Construye resumen humano conciso para el popover de EMBox v3 (Joaquín)."""
     parts: list[str] = []
     by_feat = {e["feature"]: e for e in evidence}
     if "f0_median_hz" in by_feat:
@@ -1089,7 +975,7 @@ def _build_popover_summary(
     lat = turn_metrics.get("response_latency_ms")
     if lat is not None:
         if previous_context and previous_context.get("turn_id"):
-            parts.append(f"Latencia {lat} ms (tras pregunta {previous_context['turn_id']})")
+            parts.append(f"Latencia {lat} ms (tras {previous_context['turn_id']})")
         else:
             parts.append(f"Latencia {lat} ms")
     elif previous_context and previous_context.get("turn_id"):
@@ -1099,18 +985,15 @@ def _build_popover_summary(
 
 def _compute_metrics_delta(prev_metrics: dict[str, Any], new_metrics: dict[str, Any], prev_len: int, new_len: int) -> dict[str, Any]:
     delta: dict[str, Any] = {"length_ms": int(new_len - prev_len)}
-    for key in ("f0_median_hz", "f0_range_st", "rms_dbfs", "hnr_db", "cpp_db", "jitter_local_pct", "shimmer_local_pct", "centroid_hz"):
+    for key in ("f0_median_hz", "f0_range_st", "rms_dbfs", "hnr_db", "cpp_db", "jitter_local_pct", "shimmer_local_pct", "centroid_hz", "f1_median_hz", "f2_median_hz"):
         v1 = prev_metrics.get(key)
         v2 = new_metrics.get(key)
-        if v1 is not None and v2 is not None:
-            delta[key] = finite_or_none(v2 - v1, 3)
-        else:
-            delta[key] = None
+        delta[key] = finite_or_none(v2 - v1, 3) if (v1 is not None and v2 is not None) else None
     return delta
 
 
 def compute_waveform_preview(y: np.ndarray, sr: int, max_points: int = 1800) -> dict[str, Any]:
-    """Genera envolvente min/max compacta para visualización ágil en Viewer y Línea de Tiempo."""
+    """Genera envolvente min/max compacta para visualización ágil en pantalla."""
     n = len(y)
     duration_ms = int(round(n / float(sr) * 1000.0))
     bins = min(max_points, max(100, n // max(1, sr // 100)))
@@ -1130,7 +1013,7 @@ def compute_waveform_preview(y: np.ndarray, sr: int, max_points: int = 1800) -> 
 
 
 def compute_global_f0_contour(y: np.ndarray, sr: int, cfg: AnalysisConfig, step_sec: float = 0.02) -> dict[str, Any]:
-    """Contorno F0 global sincronizado a resolución de cuadro para gráfico del Viewer y API."""
+    """Contorno F0 global sincronizado a resolución de cuadro."""
     sound = parselmouth.Sound(y, sampling_frequency=sr)
     try:
         pitch = sound.to_pitch_cc(
@@ -1159,7 +1042,7 @@ def run_analysis(
     turns_data: dict[str, Any] | None = None,
     subject_id: str | None = None,
     analysis_id: str = "AN-0001",
-    project_id: str = "Proyecto_EMBox",
+    project_id: str = "EMBox_Bioacustico",
     recording_id: str | None = None,
     preserve_pitch_preference: bool = True,
     progress: Callable[[float], None] | None = None,
@@ -1167,7 +1050,6 @@ def run_analysis(
     """Ejecuta el análisis bioacústico completo por ventanas sobre el sujeto de interés."""
     cfg.validate(sr)
     duration_sec = len(y) / float(sr)
-    duration_ms = audio_meta["duration_ms"]
     audio_origin = audio_meta.get("audio_origin", "original")
     resolved_subject = _resolve_subject_id(turns_data, subject_id or baseline.get("subject_id"))
     single_speaker = turns_data is None
@@ -1190,7 +1072,6 @@ def run_analysis(
         current_turn, prev_ctx = _find_previous_context(start_ms, end_ms, turns_data, resolved_subject)
         turn_metrics = compute_turn_verbal_metrics(current_turn, prev_ctx, seg["pauses"])
 
-        # Regla: colas incompletas conservan mediciones pero se abstienen de comparación
         if end_sec - t < cfg.window_sec - 1e-6:
             seg["quality"]["eligible"] = False
             seg["quality"]["level"] = "INSUFICIENTE"
@@ -1228,8 +1109,8 @@ def run_analysis(
         if progress:
             progress((idx + 1) / max(1, len(starts_sec)))
 
-    # Tendencia sostenida de estado de ánimo (mood trend) separada de cambios locales
-    mood_series: list[dict[str, Any]] = []
+    # Tendencia sostenida por bloques (estado de ánimo en bloques largos vs. variación local puntual en segundos)
+    sustained_series: list[dict[str, Any]] = []
     arousal_buf: list[float] = []
     tension_buf: list[float] = []
     k_roll = max(3, int(cfg.mood_rolling_windows))
@@ -1239,17 +1120,16 @@ def run_analysis(
             arousal_buf.append(ind["arousal_z"])
         if ind["vocal_tension_z"] is not None:
             tension_buf.append(ind["vocal_tension_z"])
-        mood_series.append(
+        sustained_series.append(
             {
                 "time_ms": (w["start_ms"] + w["end_ms"]) // 2,
                 "arousal_z": ind["arousal_z"],
                 "vocal_tension_z": ind["vocal_tension_z"],
-                "arousal_mood_trend": finite_or_none(np.mean(arousal_buf[-k_roll:]), 3) if arousal_buf else None,
-                "tension_mood_trend": finite_or_none(np.mean(tension_buf[-k_roll:]), 3) if tension_buf else None,
+                "arousal_sustained_trend": finite_or_none(np.mean(arousal_buf[-k_roll:]), 3) if arousal_buf else None,
+                "tension_sustained_trend": finite_or_none(np.mean(tension_buf[-k_roll:]), 3) if tension_buf else None,
             }
         )
 
-    # Fusión de ventanas consecutivas en Alertas candidatas (amarillo)
     raw_alerts: list[dict[str, Any]] = []
     for w in windows:
         ev = w["comparison"]["evidence"]
@@ -1300,7 +1180,7 @@ def run_analysis(
             ind["convergence_families"] = len(fams)
             ind["triggered_families"] = fams
 
-        summary = _build_popover_summary(ev_final, ind, t_metrics, prev_ctx)
+        summary = _build_candidate_summary(ev_final, ind, t_metrics, prev_ctx)
 
         v1 = {
             "version": 1,
@@ -1340,8 +1220,9 @@ def run_analysis(
                 "pauses": seg_full["pauses"],
                 "evidence": ev_final,
                 "indicators": ind,
-                "summary_for_popover": summary,
+                "summary": summary,
                 "window_ids": ra["window_ids"],
+                "human_checklist": {"checked_codes": [], "note": "", "updated_by": None, "updated_at": None},
                 "revision_version": 1,
                 "revision_history": [v1],
             }
@@ -1385,16 +1266,9 @@ def run_analysis(
         "feature_dictionary": {
             k: {"unit": v[0], "family": v[1], "definition": v[2]} for k, v in FEATURE_SPECS.items()
         },
-        "affective_supervised_port": {
-            "status": "not_loaded",
-            "port_ready": True,
-            "model_id": None,
-            "metrics": None,
-            "predictions": [],
-            "reason": "Puerto opcional preparado para estimador dimensional en español con evaluación speaker-independent (CCC/MAE/RMSE). Sin pesos entrenados.",
-        },
+        "scans_cbca_guide": SCANS_CBCA_GUIDE,
         "windows": windows,
-        "mood_series": mood_series,
+        "sustained_series": sustained_series,
         "f0_contour": f0_contour,
         "waveform_preview": waveform,
         "alerts": alerts,
@@ -1418,61 +1292,59 @@ def adjust_segment_versioned(
 ) -> dict[str, Any]:
     """Ajusta bordes y/o estado de un segmento SIN sobrescribir versiones previas (ej. 5-10s -> 5-11s)."""
     if not author.strip():
-        raise BioacousticError("Debe indicar el nombre del especialista ('author').", error_code="MISSING_AUTHOR", http_status=400)
+        raise BioacousticError("Debe indicar el nombre del especialista ('author').", error_code="MISSING_AUTHOR")
     if not reason.strip():
-        raise BioacousticError("Debe registrar una justificación ('reason') para trazabilidad pericial.", error_code="MISSING_REASON", http_status=400)
+        raise BioacousticError("Debe registrar una justificación ('reason') para trazabilidad pericial.", error_code="MISSING_REASON")
 
     state_target = (new_state or candidate["state"]).strip().lower()
     if state_target not in VALID_STATES:
-        raise BioacousticError(
-            f"Estado inválido '{state_target}'. Use: {', '.join(VALID_STATES)}.",
-            error_code="INVALID_STATE",
-            http_status=400,
-        )
+        raise BioacousticError(f"Estado inválido '{state_target}'. Use: {', '.join(VALID_STATES)}.", error_code="INVALID_STATE")
 
     duration_ms = audio_meta["duration_ms"]
     if new_interval_raw is not None:
-        iv = normalize_interval_ms(new_interval_raw, duration_ms=duration_ms, label="nuevo intervalo de segmento")
+        interval = normalize_interval_ms(new_interval_raw, duration_ms=duration_ms)
     else:
-        iv = {
+        interval = {
             "initTimeInMS": candidate["initTimeInMS"],
             "lengthInMS": candidate["lengthInMS"],
             "start_ms": candidate["start_ms"],
             "end_ms": candidate["end_ms"],
         }
 
+    resolved_subject = _resolve_subject_id(turns_data, candidate.get("subject_id") or baseline.get("subject_id"))
+    if turns_data is not None and resolved_subject:
+        ok, err_msg = _interval_belongs_to_subject(interval["start_ms"], interval["end_ms"], turns_data, resolved_subject)
+        if not ok:
+            raise BioacousticError(err_msg or "Intervalo fuera del sujeto de interés.", error_code="NON_TARGET_SPEAKER")
+
+    s_idx = int(round((interval["start_ms"] / 1000.0) * sr))
+    e_idx = int(round((interval["end_ms"] / 1000.0) * sr))
     audio_origin = audio_meta.get("audio_origin", "original")
-    s_idx = int(round(iv["start_ms"] / 1000.0 * sr))
-    e_idx = int(round(iv["end_ms"] / 1000.0 * sr))
-    seg = extract_segment(y[s_idx:e_idx], sr, cfg, audio_origin=audio_origin, offset_ms=iv["start_ms"])
-    cur_turn, prev_ctx = _find_previous_context(iv["start_ms"], iv["end_ms"], turns_data, candidate.get("subject_id"))
-    t_metrics = compute_turn_verbal_metrics(cur_turn, prev_ctx, seg["pauses"])
-    comp = evaluate_indicators(seg, baseline, cfg, turn_metrics=t_metrics)
-    ind = comp["indicators"]
-    ev = comp["evidence"]
+    seg_new = extract_segment(y[s_idx:e_idx], sr, cfg, audio_origin=audio_origin, offset_ms=interval["start_ms"])
+    cur_turn, prev_ctx = _find_previous_context(interval["start_ms"], interval["end_ms"], turns_data, resolved_subject)
+    t_metrics = compute_turn_verbal_metrics(cur_turn, prev_ctx, seg_new["pauses"])
+    comp_new = evaluate_indicators(seg_new, baseline, cfg, turn_metrics=t_metrics)
+    ind_new = comp_new["indicators"]
+    ev_new = comp_new["evidence"]
 
-    prev_rev = candidate["revision_history"][-1]
-    next_version = int(prev_rev["version"]) + 1
-    delta = _compute_metrics_delta(
-        prev_rev["metrics"],
-        seg["measures"],
-        int(prev_rev["lengthInMS"]),
-        int(iv["lengthInMS"]),
-    )
+    prev_entry = candidate["revision_history"][-1]
+    prev_len = int(prev_entry["lengthInMS"])
+    delta = _compute_metrics_delta(prev_entry["metrics"], seg_new["measures"], prev_len, interval["lengthInMS"])
 
+    next_ver = int(candidate["revision_version"]) + 1
     ts = local_now_iso()
-    new_rev = {
-        "version": next_version,
-        "initTimeInMS": iv["initTimeInMS"],
-        "lengthInMS": iv["lengthInMS"],
-        "start_ms": iv["start_ms"],
-        "end_ms": iv["end_ms"],
+    new_entry = {
+        "version": next_ver,
+        "initTimeInMS": interval["initTimeInMS"],
+        "lengthInMS": interval["lengthInMS"],
+        "start_ms": interval["start_ms"],
+        "end_ms": interval["end_ms"],
         "state": state_target,
         "color": STATE_TO_COLOR[state_target],
-        "metrics": deepcopy(seg["measures"]),
-        "invalid_reasons": deepcopy(seg["invalid_reasons"]),
-        "indicators": deepcopy(ind),
-        "pauses": deepcopy(seg["pauses"]),
+        "metrics": deepcopy(seg_new["measures"]),
+        "invalid_reasons": deepcopy(seg_new["invalid_reasons"]),
+        "indicators": deepcopy(ind_new),
+        "pauses": deepcopy(seg_new["pauses"]),
         "turn_metrics": deepcopy(t_metrics),
         "previous_context": deepcopy(prev_ctx),
         "delta_from_prev": delta,
@@ -1481,116 +1353,21 @@ def adjust_segment_versioned(
         "timestamp": ts,
     }
 
-    candidate["initTimeInMS"] = iv["initTimeInMS"]
-    candidate["lengthInMS"] = iv["lengthInMS"]
-    candidate["start_ms"] = iv["start_ms"]
-    candidate["end_ms"] = iv["end_ms"]
-    candidate["state"] = state_target
-    candidate["color"] = STATE_TO_COLOR[state_target]
-    candidate["measures"] = seg["measures"]
-    candidate["invalid_reasons"] = seg["invalid_reasons"]
-    candidate["pauses"] = seg["pauses"]
-    candidate["indicators"] = ind
-    candidate["evidence"] = ev if ev else candidate.get("evidence", [])
-    candidate["turn_metrics"] = t_metrics
-    candidate["previous_context"] = prev_ctx
-    candidate["summary_for_popover"] = _build_popover_summary(candidate["evidence"], ind, t_metrics, prev_ctx)
-    candidate["revision_version"] = next_version
-    candidate["revision_history"].append(new_rev)
-
-    return {
-        "candidate_id": candidate["candidate_id"],
-        "current_version": next_version,
-        "state": state_target,
-        "color": STATE_TO_COLOR[state_target],
-        "initTimeInMS": iv["initTimeInMS"],
-        "lengthInMS": iv["lengthInMS"],
-        "start_ms": iv["start_ms"],
-        "end_ms": iv["end_ms"],
-        "summary_for_popover": candidate["summary_for_popover"],
-        "revision_history": deepcopy(candidate["revision_history"]),
-        "history_entry": {
-            "action": f"Segmento {candidate['candidate_id']} actualizado a v{next_version} ({state_target})",
-            "detail": (
-                f"[{prev_rev['start_ms']}–{prev_rev['end_ms']} ms] → "
-                f"[{iv['start_ms']}–{iv['end_ms']} ms] · Δdur {delta['length_ms']:+d} ms · {author.strip()}"
-            ),
-            "author": author.strip(),
-            "reason": reason.strip(),
-            "timestamp": ts,
-        },
-    }
-
-
-def create_manual_segment(
-    y: np.ndarray,
-    sr: int,
-    cfg: AnalysisConfig,
-    baseline: dict[str, Any],
-    interval_raw: dict[str, Any],
-    *,
-    candidate_id: str,
-    audio_meta: dict[str, Any],
-    state: str = "segmento",
-    author: str = "Especialista",
-    reason: str = "Segmento creado manualmente por el especialista",
-    turns_data: dict[str, Any] | None = None,
-    subject_id: str | None = None,
-) -> dict[str, Any]:
-    """Permite al especialista crear un segmento manual aunque el sistema no haya generado alerta."""
-    iv = normalize_interval_ms(interval_raw, duration_ms=audio_meta["duration_ms"], label="segmento manual")
-    audio_origin = audio_meta.get("audio_origin", "original")
-    s_idx = int(round(iv["start_ms"] / 1000.0 * sr))
-    e_idx = int(round(iv["end_ms"] / 1000.0 * sr))
-    seg = extract_segment(y[s_idx:e_idx], sr, cfg, audio_origin=audio_origin, offset_ms=iv["start_ms"])
-    cur_turn, prev_ctx = _find_previous_context(iv["start_ms"], iv["end_ms"], turns_data, subject_id)
-    t_metrics = compute_turn_verbal_metrics(cur_turn, prev_ctx, seg["pauses"])
-    comp = evaluate_indicators(seg, baseline, cfg, turn_metrics=t_metrics)
-    ind = comp["indicators"]
-    ev = comp["evidence"]
-    summary = _build_popover_summary(ev, ind, t_metrics, prev_ctx)
-    state_norm = state if state in VALID_STATES else "segmento"
-    ts = local_now_iso()
-
-    v1 = {
-        "version": 1,
-        "initTimeInMS": iv["initTimeInMS"],
-        "lengthInMS": iv["lengthInMS"],
-        "start_ms": iv["start_ms"],
-        "end_ms": iv["end_ms"],
-        "state": state_norm,
-        "color": STATE_TO_COLOR[state_norm],
-        "metrics": deepcopy(seg["measures"]),
-        "invalid_reasons": deepcopy(seg["invalid_reasons"]),
-        "indicators": deepcopy(ind),
-        "pauses": deepcopy(seg["pauses"]),
-        "turn_metrics": deepcopy(t_metrics),
-        "previous_context": deepcopy(prev_ctx),
-        "delta_from_prev": None,
-        "author": author.strip() or "Especialista",
-        "reason": reason.strip() or "Segmento manual",
-        "timestamp": ts,
-    }
-
-    return {
-        "candidate_id": candidate_id,
-        "channel": "audio_bioacoustic",
-        "state": state_norm,
-        "color": STATE_TO_COLOR[state_norm],
-        "initTimeInMS": iv["initTimeInMS"],
-        "lengthInMS": iv["lengthInMS"],
-        "start_ms": iv["start_ms"],
-        "end_ms": iv["end_ms"],
-        "subject_id": subject_id or baseline.get("subject_id") or "sujeto_unico",
-        "previous_context": prev_ctx,
-        "turn_metrics": t_metrics,
-        "measures": seg["measures"],
-        "invalid_reasons": seg["invalid_reasons"],
-        "pauses": seg["pauses"],
-        "evidence": ev,
-        "indicators": ind,
-        "summary_for_popover": summary,
-        "window_ids": [],
-        "revision_version": 1,
-        "revision_history": [v1],
-    }
+    updated = deepcopy(candidate)
+    updated["state"] = state_target
+    updated["color"] = STATE_TO_COLOR[state_target]
+    updated["initTimeInMS"] = interval["initTimeInMS"]
+    updated["lengthInMS"] = interval["lengthInMS"]
+    updated["start_ms"] = interval["start_ms"]
+    updated["end_ms"] = interval["end_ms"]
+    updated["previous_context"] = prev_ctx
+    updated["turn_metrics"] = t_metrics
+    updated["measures"] = seg_new["measures"]
+    updated["invalid_reasons"] = seg_new["invalid_reasons"]
+    updated["pauses"] = seg_new["pauses"]
+    updated["evidence"] = ev_new
+    updated["indicators"] = ind_new
+    updated["summary"] = _build_candidate_summary(ev_new, ind_new, t_metrics, prev_ctx)
+    updated["revision_version"] = next_ver
+    updated["revision_history"].append(new_entry)
+    return updated

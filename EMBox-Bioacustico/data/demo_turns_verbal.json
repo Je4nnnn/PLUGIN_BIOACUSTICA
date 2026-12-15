@@ -1,0 +1,77 @@
+{
+  "schema_version": "embox-verbal-turns/1.0",
+  "recording_id": "demo_entrevista_pericial",
+  "source_sha256": "0717d9ac84db0eac4a13655400b58c40828abe6c2e5b1dc9affbf98a7f19674d",
+  "time_origin": "decoded_audio_zero",
+  "subject_ids": [
+    "SDI_01"
+  ],
+  "turns": [
+    {
+      "turn_id": "T001",
+      "speaker_id": "SDI_01",
+      "speaker_role": "subject_of_interest",
+      "turn_type": "statement",
+      "start_ms": 0,
+      "end_ms": 4000,
+      "overlap": false,
+      "text": "Mire, yo venía recién llegando muy alterado por lo que pasó afuera.",
+      "word_count": 12,
+      "disfluencies": []
+    },
+    {
+      "turn_id": "T002",
+      "speaker_id": "SDI_01",
+      "speaker_role": "subject_of_interest",
+      "turn_type": "statement",
+      "start_ms": 4000,
+      "end_ms": 10000,
+      "overlap": false,
+      "text": "Trabajo hace ocho años en ese mismo horario, vivo a dos cuadras y suelo caminar tranquilo.",
+      "word_count": 16,
+      "disfluencies": []
+    },
+    {
+      "turn_id": "T003",
+      "speaker_id": "ENT_01",
+      "speaker_role": "interviewer",
+      "turn_type": "question",
+      "start_ms": 10000,
+      "end_ms": 13800,
+      "overlap": false,
+      "text": "¿Dónde estuvo usted esa noche entre las diez y las once?",
+      "word_count": 11,
+      "disfluencies": []
+    },
+    {
+      "turn_id": "T004",
+      "speaker_id": "SDI_01",
+      "speaker_role": "subject_of_interest",
+      "turn_type": "answer",
+      "parent_question_id": "T003",
+      "start_ms": 14400,
+      "end_ms": 20000,
+      "overlap": false,
+      "text": "Eh... bueno, esa noche me quedé solo revisando unas llaves antes de salir.",
+      "word_count": 13,
+      "disfluencies": [
+        {
+          "type": "filled_pause",
+          "text": "Eh..."
+        }
+      ]
+    },
+    {
+      "turn_id": "T005",
+      "speaker_id": "SDI_01",
+      "speaker_role": "subject_of_interest",
+      "turn_type": "statement",
+      "start_ms": 20000,
+      "end_ms": 24000,
+      "overlap": false,
+      "text": "Después volví directo a mi casa sin hablar con nadie más.",
+      "word_count": 11,
+      "disfluencies": []
+    }
+  ]
+}

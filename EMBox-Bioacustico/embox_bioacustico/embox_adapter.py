@@ -1,20 +1,19 @@
-"""Adaptador de exportación para EMBox v3 (JSON contratos) y EMBOX_LOCAL v0.5 (project.json)."""
+"""Adaptador y contrato de interoperabilidad futura con EMBox (y compatibilidad EMBOX_LOCAL v0.5)."""
 
 from __future__ import annotations
 
 import csv
-import hashlib
 import shutil
 import zipfile
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from . import FUTURE_EMBOX_CONTRACT_VERSION, PLUGIN_NAME, __version__
 from .engine import FEATURE_SPECS
 from .models import (
-    BioacousticError,
     STATE_TO_EMBOX_LABEL,
-    dumps_strict,
+    BioacousticError,
     local_now_iso,
     sha256_file,
     write_json_strict,
@@ -55,7 +54,7 @@ def export_analysis_bundle(
     include_unconfirmed: bool = True,
     export_embox_v05: bool = True,
 ) -> dict[str, Any]:
-    """Exporta paquete completo reproducible para peritaje, EMBox v3 (Joaquín) y EMBOX_LOCAL v0.5."""
+    """Exporta reporte completo y contrato desacoplado para futura integración en EMBox."""
     out = Path(output_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
 
@@ -64,7 +63,7 @@ def export_analysis_bundle(
     full_report["baselines_history"] = deepcopy(baselines_history or [report.get("baseline")])
     full_report["history_log"] = deepcopy(history_log or [])
 
-    # 1. Reporte bioacústico completo (trazabilidad científica y pericial)
+    # 1. Reporte bioacústico completo
     report_path = write_json_strict(out / "reporte_bioacustico.json", full_report)
 
     # 2. Tabla CSV de ventanas (auditoría cuantitativa)
@@ -101,31 +100,37 @@ def export_analysis_bundle(
             }
             writer.writerow(row)
 
-    # 3. Contrato EMBox v3 para Joaquín (alerts + baseline + ambient_events + history)
-    v3_payload = {
-        "schema_version": "embox-v3-bioacoustic-export/1.0",
+    # 3. Contrato futuro de integración con EMBox (meta de Trabajo de Título)
+    future_contract = {
+        "schema_version": FUTURE_EMBOX_CONTRACT_VERSION,
+        "integration_status": "standalone_ready_for_future_embox_adapter",
+        "plugin": PLUGIN_NAME,
+        "plugin_version": __version__,
         "exported_at": local_now_iso(),
+        "time_origin": "decoded_audio_zero",
+        "time_unit": "ms",
+        "polymorphic_events_spec": ["onPlay", "onStop", "onSeek", "onResize", "onAnalyze", "onPromotePIN"],
         "project_id": report.get("project_id"),
         "recording_id": report.get("recording_id"),
         "analysis_id": report.get("analysis_id"),
         "source": report.get("source"),
         "baseline": report.get("baseline"),
         "baselines_history": deepcopy(baselines_history or [report.get("baseline")]),
-        "alerts": deepcopy(report.get("alerts", [])),
+        "candidates": deepcopy(report.get("alerts", [])),
         "ambient_events": deepcopy(ambient_events or []),
         "history_log": deepcopy(history_log or []),
     }
-    v3_path = write_json_strict(out / "embox_v3_timeline.json", v3_payload)
+    future_path = write_json_strict(out / "embox_future_contract.json", future_contract)
 
     result: dict[str, Any] = {
         "output_dir": str(out),
         "report_path": str(report_path),
         "csv_path": str(csv_path),
-        "embox_v3_path": str(v3_path),
+        "future_contract_path": str(future_path),
         "embox_v05_exported": False,
     }
 
-    # 4. Compatibilidad hacia EMBOX_LOCAL v0.5 (project.json + tags_embox.json + procedencia)
+    # 4. Paquete de interoperabilidad verificada hacia EMBOX_LOCAL v0.5
     if export_embox_v05:
         src = report.get("source") or {}
         src_path = Path(src["path"]) if src.get("path") else None
@@ -135,7 +140,6 @@ def export_analysis_bundle(
                 raise BioacousticError(
                     "El SHA-256 del archivo WAV original cambió respecto del reporte.",
                     error_code="HASH_MISMATCH",
-                    http_status=409,
                 )
             embox_dir = out / "embox_v05_proyecto"
             embox_dir.mkdir(parents=True, exist_ok=True)
@@ -143,7 +147,7 @@ def export_analysis_bundle(
             if not copied_wav.exists():
                 shutil.copy2(src_path, copied_wav)
             if sha256_file(copied_wav) != actual_sha:
-                raise BioacousticError("Error de integridad al copiar el WAV para EMBox.", error_code="HASH_MISMATCH", http_status=500)
+                raise BioacousticError("Error de integridad al copiar el WAV para EMBox.", error_code="HASH_MISMATCH")
 
             tags: list[dict[str, Any]] = []
             for alert in report.get("alerts", []):
@@ -158,46 +162,39 @@ def export_analysis_bundle(
                         "canal": EMBOX_CHANNEL_NAME,
                         "source": str(copied_wav),
                         "code": f"{label} {alert['candidate_id']}",
-                        "desc": (
-                            f"{alert.get('summary_for_popover', '')} | "
-                            f"Estado: {state} (v{alert.get('revision_version', 1)}). "
-                            "Propuesta bioacústica descriptiva; no constituye diagnóstico emocional ni detección de engaño."
-                        ),
+                        "desc": alert.get("summary") or label,
                         "initTimeInMS": int(alert["initTimeInMS"]),
                         "lengthInMS": int(alert["lengthInMS"]),
                     }
                 )
 
-            jar = discover_embox_audio_jar(src_path)
+            jar_path = discover_embox_audio_jar(src_path)
+            channels = [str(jar_path)] if jar_path else ["plugins/audioplugin-1.0-SNAPSHOT.jar"]
             project_json = {
-                "name": f"EMBox Bioacústica — {report.get('recording_id', 'sesion')}",
-                "channels": [str(jar)] if jar else [],
-                "sources": [{"canal": EMBOX_CHANNEL_NAME, "pathToSource": str(copied_wav)}],
+                "name": str(report.get("project_id") or "EMBox_Bioacustico"),
+                "channels": channels,
+                "sources": [{"pathToSource": str(copied_wav), "canal": EMBOX_CHANNEL_NAME}],
                 "tags": tags,
             }
-            proj_path = write_json_strict(embox_dir / "project.json", project_json)
+            pj_path = write_json_strict(embox_dir / "project.json", project_json)
             tags_path = write_json_strict(embox_dir / "tags_embox.json", tags)
             prov_path = write_json_strict(
                 embox_dir / "procedencia_embox.json",
                 {
-                    "schema_version": "bioacoustic-embox-provenance/1.0",
-                    "generated_at": local_now_iso(),
-                    "source_path": str(src_path),
+                    "schema_version": FUTURE_EMBOX_CONTRACT_VERSION,
                     "source_sha256": actual_sha,
-                    "audio_origin": src.get("audio_origin", "original"),
-                    "report_sha256": hashlib.sha256(dumps_strict(full_report).encode("utf-8")).hexdigest(),
-                    "exported_tags_count": len(tags),
-                    "include_unconfirmed": include_unconfirmed,
+                    "copied_wav": str(copied_wav),
+                    "tags_count": len(tags),
                 },
             )
             result.update(
                 {
                     "embox_v05_exported": True,
-                    "embox_project_path": str(proj_path),
-                    "embox_tags_path": str(tags_path),
-                    "embox_provenance_path": str(prov_path),
-                    "exported_tags_count": len(tags),
+                    "embox_project_dir": str(embox_dir),
+                    "embox_project_json": str(pj_path),
+                    "embox_tags_json": str(tags_path),
+                    "embox_provenance_json": str(prov_path),
+                    "embox_tags_count": len(tags),
                 }
             )
-
     return result
